@@ -1,0 +1,87 @@
+# Construit les images Kubernetes et les pousse sur
+# ghcr.io/cloud-gouv/apistration/<app>:<sha court>, le tag utilisé dans
+# apipartenaire-helm (environments/<env>.yaml).
+#
+# Remplace les déploiements de l'équipe (sautés hors de develop) : une image
+# n'est construite que si les tests et le lint de son application ont réussi.
+#   - « API: CI - CD » réussi sur develop-2  → image siade
+#   - « Site: CI - CD » réussi sur develop-2 → image site
+# Bouton « Run workflow » : construit les deux images sans attendre les tests.
+#
+# workflow_run ne marche que si ce fichier est sur la branche par défaut du
+# dépôt : develop-2 doit être la branche par défaut du fork.
+# Secret requis : GHCR_TOKEN, PAT classique avec write:packages sur
+# l'organisation cloud-gouv (durée de vie ≤ 366 jours, règle DINUM).
+name: Images Kubernetes
+
+on:
+  workflow_run:
+    workflows: ["API: CI - CD", "Site: CI - CD"]
+    types: [completed]
+    branches: [develop-2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: siade
+            dockerfile: siade/Dockerfile
+            ci: "API: CI - CD"
+          - app: site
+            dockerfile: site/Dockerfile.production
+            ci: "Site: CI - CD"
+    steps:
+      # Lancement manuel : les deux images. Sinon : seulement l'application
+      # dont la CI vient de réussir (matrix n'est pas permis dans le if du job).
+      - name: Faut-il construire ${{ matrix.app }} ?
+        id: go
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event.workflow_run.conclusion == 'success' &&
+           github.event.workflow_run.name == matrix.ci)
+        run: echo "build=true" >> "$GITHUB_OUTPUT"
+
+      # Le commit qui a passé les tests (et non le dernier de la branche)
+      - uses: actions/checkout@v4
+        if: steps.go.outputs.build == 'true'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Tag (sha court, 9 caractères)
+        id: tag
+        if: steps.go.outputs.build == 'true'
+        run: echo "sha=$(git rev-parse --short=9 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.go.outputs.build == 'true'
+
+      - uses: docker/login-action@v3
+        if: steps.go.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      # Contexte = racine du dépôt (les Dockerfiles copient commons/ et bin/)
+      - uses: docker/build-push-action@v6
+        if: steps.go.outputs.build == 'true'
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/cloud-gouv/apistration/${{ matrix.app }}:${{ steps.tag.outputs.sha }}
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+      - name: Résumé
+        if: steps.go.outputs.build == 'true'
+        run: echo "ghcr.io/cloud-gouv/apistration/${{ matrix.app }}:${{ steps.tag.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
