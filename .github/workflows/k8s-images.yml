@@ -157,6 +157,6 @@ jobs:
           if [ "$(gh pr list --repo "$HELM_REPO" --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
             gh pr create --repo "$HELM_REPO" --base develop --head "$BRANCH" \
               --title "Deploy ${TAG} on sandbox" \
-              --body "Images construites par la CI depuis https://github.com/datagouv/apistration/commit/${SOURCE_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Les commits de la PR indiquent quelles images (siade, site) changent."
+              --body "Images construites par la CI depuis ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${SOURCE_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Les commits de la PR indiquent quelles images (siade, site) changent."
           fi
           echo "PR : branche ${BRANCH} sur ${HELM_REPO}" >> "$GITHUB_STEP_SUMMARY"
