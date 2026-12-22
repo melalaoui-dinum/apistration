@@ -85,3 +85,78 @@ jobs:
       - name: Résumé
         if: steps.go.outputs.build == 'true'
         run: echo "ghcr.io/cloud-gouv/apistration/${{ matrix.app }}:${{ steps.tag.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Propose le déploiement sur la sandbox : PR dans cloud-gouv/apipartenaire-helm
+  # (branche develop, suivie par ArgoCD), validée par l'équipe Kube.
+  # Une PR par commit : siade et site, construits par deux runs séparés,
+  # écrivent dans la même branche deploy/sandbox-<sha> (le second met à jour
+  # la PR du premier). La concurrency les fait passer l'un après l'autre.
+  # Secret requis : HELM_REPO_TOKEN (Contents + Pull requests en écriture sur
+  # cloud-gouv/apipartenaire-helm, durée de vie ≤ 366 jours).
+  sandbox-pr:
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sandbox-pr-${{ github.event.workflow_run.head_sha || github.sha }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.HELM_REPO_TOKEN }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      CI_NAME: ${{ github.event.workflow_run.name }}
+      HELM_REPO: cloud-gouv/apipartenaire-helm
+      VALUES: environments/sandbox.yaml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: cloud-gouv/apipartenaire-helm
+          ref: develop
+          fetch-depth: 0
+          token: ${{ secrets.HELM_REPO_TOKEN }}
+
+      - name: Changer le tag et ouvrir (ou mettre à jour) la PR
+        run: |
+          set -euo pipefail
+          TAG="${SOURCE_SHA:0:9}"
+          BRANCH="deploy/sandbox-${TAG}"
+          case "$CI_NAME" in
+            "API: CI - CD")  APPS="siade" ;;
+            "Site: CI - CD") APPS="site" ;;
+            *)               APPS="siade site" ;;
+          esac
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            git fetch origin "$BRANCH"
+            git switch "$BRANCH"
+          else
+            git switch -c "$BRANCH"
+          fi
+
+          for APP in $APPS; do
+            sed -i -E "/repository: ghcr\.io\/cloud-gouv\/apistration\/${APP}\$/{n;s/^( *tag: ).*/\1${TAG}/;}" "$VALUES"
+            grep -A1 "apistration/${APP}\$" "$VALUES" | grep -q "tag: ${TAG}\$" \
+              || { echo "Tag de ${APP} introuvable dans ${VALUES}"; exit 1; }
+            if ! git diff --quiet; then
+              git commit -s -am "Deploy ${APP} ${TAG} on sandbox"
+            fi
+          done
+
+          # Tags déjà à jour sur develop : rien à proposer
+          if [ "$(git rev-list --count origin/develop..HEAD)" = "0" ]; then
+            echo "Rien à changer : ${VALUES} a déjà ces tags." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git push origin "$BRANCH"
+
+          if [ "$(gh pr list --repo "$HELM_REPO" --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
+            gh pr create --repo "$HELM_REPO" --base develop --head "$BRANCH" \
+              --title "Deploy ${TAG} on sandbox" \
+              --body "Images construites par la CI depuis https://github.com/datagouv/apistration/commit/${SOURCE_SHA} (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Les commits de la PR indiquent quelles images (siade, site) changent."
+          fi
+          echo "PR : branche ${BRANCH} sur ${HELM_REPO}" >> "$GITHUB_STEP_SUMMARY"
